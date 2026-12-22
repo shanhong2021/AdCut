@@ -93,3 +93,49 @@ def run_ffmpeg(args: list[str], capture: bool = False, check: bool = True) -> su
     if capture:
         return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=check)
     return subprocess.run(cmd, check=check)
+
+
+def _progress_seconds(key: str, val: str) -> float | None:
+    try:
+        if key in ("out_time_us", "out_time_ms"):
+            # ffmpeg 历史上 out_time_ms 实际输出的也是微秒
+            return int(val) / 1_000_000.0
+        if key == "out_time":
+            h, m, s = val.split(":")
+            return int(h) * 3600 + int(m) * 60 + float(s)
+    except (ValueError, AttributeError):
+        return None
+    return None
+
+
+def run_ffmpeg_progress(args: list[str], total: float, on_progress) -> None:
+    """执行 ffmpeg 并解析 -progress 输出，按 out_time/total 回调 0..1（仅在单调变化时回调）。"""
+    import tempfile
+
+    cmd = [get_ffmpeg(), "-hide_banner", "-loglevel", "error", "-y",
+           "-progress", "pipe:1", *args]
+    last = -1.0
+    with tempfile.TemporaryFile() as errf:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf)
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.decode("utf-8", "replace").strip()
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            if key not in ("out_time_us", "out_time_ms", "out_time"):
+                continue
+            sec = _progress_seconds(key, val)
+            if sec is None or total <= 0 or on_progress is None:
+                continue
+            frac = min(1.0, max(0.0, sec / total))
+            if frac > last + 1e-4:
+                last = frac
+                on_progress(frac)
+        rc = proc.wait()
+        if rc != 0:
+            errf.seek(0)
+            tail = errf.read().decode("utf-8", "replace").strip()[-500:]
+            raise RuntimeError(f"ffmpeg 处理失败: {tail}")
+    if on_progress is not None:
+        on_progress(1.0)

@@ -76,6 +76,14 @@ def parse_cut_spec(spec: str) -> list[tuple[float, float | None]]:
     return merged
 
 
+def fmt_dur(sec: float) -> str:
+    sec = max(0.0, sec)
+    if sec < 60:
+        return f"{int(sec + 0.999)}秒"
+    m = int(sec // 60)
+    return f"{m}分{int(sec % 60 + 0.5):02d}秒"
+
+
 def fmt_ts(sec: float) -> str:
     sec = max(0.0, sec)
     h = int(sec // 3600)
@@ -192,9 +200,9 @@ class App:
         self.btn_start.pack(side="left", padx=(0, 10))
         self.btn_open = ttk.Button(act, text="打开输出文件夹", command=self.open_output, state="disabled")
         self.btn_open.pack(side="left", padx=(0, 10))
-        self.progress = ttk.Progressbar(act, mode="determinate", length=220)
+        self.progress = ttk.Progressbar(act, mode="determinate", length=240, maximum=100)
         self.progress.pack(side="left", fill="x", expand=True)
-        self.lbl_status = ttk.Label(act, text="就绪", width=16, anchor="e")
+        self.lbl_status = ttk.Label(act, text="就绪", width=30, anchor="e")
         self.lbl_status.pack(side="left")
 
         # 日志
@@ -308,6 +316,34 @@ class App:
             return p, True
         return None, True
 
+    def _job_start(self, n_files: int) -> None:
+        self._job_t0 = time.time()
+        self._job_n = max(1, n_files)
+        self._last_prog = -1e9
+        self.progress["maximum"] = 100
+        self.progress["value"] = 0
+
+    def _emit_progress(self, index0: int, frac: float) -> None:
+        """index0: 当前是第几个文件(0起)；frac: 当前文件完成比例 0..1；换算为总体百分比并估算剩余时间。"""
+        n = max(1, getattr(self, "_job_n", 1))
+        frac = min(1.0, max(0.0, float(frac)))
+        overall = min(1.0, (index0 + frac) / n)
+        pct = overall * 100.0
+        now = time.time()
+        if pct < 99.9 and now - getattr(self, "_last_prog", -1e9) < 0.15:
+            return
+        self._last_prog = now
+        self.q.put(("progress", pct))
+        head = f"第{index0 + 1}/{n}个 · {pct:.0f}%"
+        if overall >= 0.999:
+            self.q.put(("status", f"第{index0 + 1}/{n}个 · 100%"))
+        elif overall > 0.03:
+            elapsed = now - getattr(self, "_job_t0", now)
+            remain = elapsed * (1.0 - overall) / overall
+            self.q.put(("status", f"{head} · 剩余约{fmt_dur(remain)}"))
+        else:
+            self.q.put(("status", f"{head} · 估算中..."))
+
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
         state = "disabled" if busy else "normal"
@@ -333,8 +369,7 @@ class App:
             messagebox.showerror("错误", "找不到 ffmpeg.exe，请确认 bin 目录完整。")
             return
         self._set_busy(True)
-        self.progress["value"] = 0
-        self.progress["maximum"] = len(files)
+        self._job_start(len(files))
         self.q.put(("status", "处理中..."))
         threading.Thread(target=self.worker, args=(files, custom, ffmpeg), daemon=True).start()
 
@@ -363,8 +398,7 @@ class App:
             return
         self._log(f"\n手动切除时间段：{desc}，待处理 {len(files)} 个文件。\n")
         self._set_busy(True)
-        self.progress["value"] = 0
-        self.progress["maximum"] = len(files)
+        self._job_start(len(files))
         self.q.put(("status", "手动切除中..."))
         threading.Thread(target=self.manual_worker, args=(files, custom, ffmpeg, cuts), daemon=True).start()
 
@@ -378,7 +412,7 @@ class App:
         try:
             for idx, src in enumerate(files, 1):
                 self.q.put(("log", f"\n{'=' * 56}\n[{idx}/{len(files)}] {src.name}\n"))
-                self.q.put(("status", f"{idx}/{len(files)}"))
+                self._emit_progress(idx - 1, 0.0)
                 try:
                     t0 = time.time()
                     dur = duration(str(src))
@@ -409,7 +443,10 @@ class App:
                                        f"保留 {len(keeps)} 段重编码中（音画对齐，请稍候）...\n"))
                     for cs, ce in eff:
                         self.q.put(("log", f"    - 切除 {fmt_ts(cs)} → {fmt_ts(ce)}  ({ce - cs:.1f}s)\n"))
-                    cut_accurate_segments(src, keeps, dst)
+                    cut_accurate_segments(
+                        src, keeps, dst,
+                        on_progress=lambda f, _i=idx - 1: self._emit_progress(_i, 0.02 + 0.98 * f),
+                    )
                     report = {
                         "input": str(src), "duration": round(dur, 2), "mode": "manual",
                         "output": str(dst),
@@ -423,7 +460,7 @@ class App:
                     self.q.put(("log", f"  完成：{dst.name}  用时 {time.time() - t0:.0f}s\n"))
                 except Exception as exc:
                     self.q.put(("log", f"  [错误] {exc}\n"))
-                self.q.put(("progress", idx))
+                self._emit_progress(idx - 1, 1.0)
         finally:
             sys.stdout, sys.stderr = old_out, old_err
             self.q.put(("log", f"\n手动切除结束，成功输出 {len(outputs)} 个文件。\n"))
@@ -438,7 +475,7 @@ class App:
         try:
             for idx, src in enumerate(files, 1):
                 self.q.put(("log", f"\n{'=' * 56}\n[{idx}/{len(files)}] {src.name}\n"))
-                self.q.put(("status", f"{idx}/{len(files)}"))
+                self._emit_progress(idx - 1, 0.0)
                 try:
                     ext = ".ts" if src.suffix.lower() in {".ts", ".m2ts", ".mts", ".mpg", ".mpeg"} else ".mp4"
                     out_dir = custom if custom else src.parent
@@ -446,17 +483,23 @@ class App:
                     t0 = time.time()
                     self.q.put(("log", "  [1/3] 提取画面与音频特征...\n"))
                     feats = extract(str(src))
+                    self._emit_progress(idx - 1, 0.2)
                     self.q.put(("log", "  [2/3] 识别广告段...\n"))
                     res = detect(feats, threshold=0.5, min_ad=10.0)
+                    self._emit_progress(idx - 1, 0.25)
                     ratio = res.stats["removed_ratio"]
                     if ratio > 0.15 or len(res.ads) > 12:
                         self.q.put(("log", f"  跳过：疑似误判（删除占比 {ratio:.1%}，{len(res.ads)} 段），未修改视频。\n"))
+                        self._emit_progress(idx - 1, 1.0)
                         continue
                     self.q.put(("log", f"  检测到 {len(res.ads)} 段，共 {res.stats['ad_total_sec']:.1f} 秒（占 {ratio:.1%}）\n"))
                     for k, a in enumerate(res.ads, 1):
                         self.q.put(("log", f"    #{k:02d} {a.start:7.1f}s - {a.end:7.1f}s  ({a.length:.1f}s)\n"))
                     self.q.put(("log", "  [3/3] 精确同步剪辑中（音画对齐，请稍候）...\n"))
-                    cut_accurate(src, res.keeps, dst)
+                    cut_accurate(
+                        src, res.keeps, dst,
+                        on_progress=lambda f, _i=idx - 1: self._emit_progress(_i, 0.25 + 0.75 * f),
+                    )
                     report = {
                         "input": str(src), "duration": round(res.duration, 2), "mode": "accurate",
                         "output": str(dst), "stats": res.stats,
@@ -471,7 +514,7 @@ class App:
                     self.q.put(("log", f"  完成：{dst.name}  用时 {time.time() - t0:.0f}s\n"))
                 except Exception as exc:
                     self.q.put(("log", f"  [错误] {exc}\n"))
-                self.q.put(("progress", idx))
+                self._emit_progress(idx - 1, 1.0)
         finally:
             sys.stdout, sys.stderr = old_out, old_err
             self.q.put(("log", f"\n全部处理结束，成功输出 {len(outputs)} 个文件。\n"))

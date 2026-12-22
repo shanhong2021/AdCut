@@ -2,27 +2,26 @@
 from __future__ import annotations
 
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 
 from .detector import Segment
-from .ffmpeg_utils import get_ffmpeg, run_ffmpeg
+from .ffmpeg_utils import run_ffmpeg, run_ffmpeg_progress
 
 
 def cut_accurate_segments(
-    input_path: Path, keeps: list[Segment], output: Path, crf: int = 20
+    input_path: Path, keeps: list[Segment], output: Path, crf: int = 20, on_progress=None
 ) -> Path:
-    exe = get_ffmpeg()
     tmpdir = Path(tempfile.mkdtemp(prefix="adcut_seg_"))
     try:
+        segs = [seg for seg in keeps if seg.end - seg.start >= 0.3]
+        total = sum(seg.end - seg.start for seg in segs)
+        done = 0.0
         lines: list[str] = []
-        for i, seg in enumerate(keeps):
-            if seg.end - seg.start < 0.3:
-                continue
+        for i, seg in enumerate(segs):
+            seg_dur = seg.end - seg.start
             part = tmpdir / f"part_{i:04d}.mp4"
             cmd = [
-                exe, "-hide_banner", "-loglevel", "error", "-y",
                 "-ss", f"{seg.start:.3f}", "-to", f"{seg.end:.3f}",
                 "-i", str(input_path),
                 "-map", "0",
@@ -31,11 +30,21 @@ def cut_accurate_segments(
                 "-avoid_negative_ts", "make_zero",
                 str(part),
             ]
-            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            if r.returncode != 0 or not part.exists() or part.stat().st_size == 0:
-                raise RuntimeError(
-                    f"第 {i + 1} 段重编码失败: {r.stderr.decode('utf-8', 'replace')[-300:]}"
-                )
+
+            def _cb(frac: float, _done=done, _seg_dur=seg_dur) -> None:
+                if on_progress is not None and total > 0:
+                    on_progress(min(1.0, (_done + frac * _seg_dur) / total))
+
+            try:
+                if on_progress is None:
+                    run_ffmpeg(cmd)
+                else:
+                    run_ffmpeg_progress(cmd, seg_dur, _cb)
+            except Exception as exc:
+                raise RuntimeError(f"第 {i + 1} 段重编码失败: {exc}") from exc
+            if not part.exists() or part.stat().st_size == 0:
+                raise RuntimeError(f"第 {i + 1} 段重编码失败: 输出文件为空")
+            done += seg_dur
             lines.append(f"file '{part.as_posix()}'")
         if not lines:
             raise RuntimeError("没有可输出的片段")
@@ -45,6 +54,8 @@ def cut_accurate_segments(
             "-f", "concat", "-safe", "0", "-i", str(list_file),
             "-c", "copy", "-movflags", "+faststart", str(output),
         ])
+        if on_progress is not None:
+            on_progress(1.0)
         return output
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)

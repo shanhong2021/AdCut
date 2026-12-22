@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 from .detector import Segment
-from .ffmpeg_utils import get_ffmpeg, probe, run_ffmpeg
+from .ffmpeg_utils import get_ffmpeg, probe, run_ffmpeg, run_ffmpeg_progress
 
 
 def _container(input_path: Path, output: Path | None) -> Path:
@@ -78,7 +78,7 @@ def cut_fast(
 
 
 def cut_accurate(
-    input_path: Path, keeps: list[Segment], output: Path, crf: int = 20
+    input_path: Path, keeps: list[Segment], output: Path, crf: int = 20, on_progress=None
 ) -> Path:
     """帧级精确模式：使用 filter_complex trim + concat 重编码。"""
     audio = _has_audio(input_path)
@@ -108,7 +108,11 @@ def cut_accurate(
         cmd += ["-map", "[outa]", "-c:a", "aac", "-b:a", "160k"]
     cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
             "-movflags", "+faststart", str(output)]
-    run_ffmpeg(cmd)
+    if on_progress is None:
+        run_ffmpeg(cmd)
+        return output
+    total = sum(max(0.0, s.end - s.start) for s in keeps)
+    run_ffmpeg_progress(cmd, total, on_progress)
     return output
 
 
