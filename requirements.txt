@@ -1,0 +1,4 @@
+numpy>=1.24
+imageio-ffmpeg>=0.4.9
+# 桌面拖拽版（gui/app.py）额外需要：
+tkinterdnd2>=0.4.2
