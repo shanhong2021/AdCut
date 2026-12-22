@@ -116,6 +116,32 @@ def probe_duration(path: str) -> float:
     return 0.0
 
 
+def parse_ep_spec(text: str) -> set[int]:
+    """解析集数范围，例如 "3-5,8,12" / "5-10" / "01，03". 返回集数集合。"""
+    out: set[int] = set()
+    for part in re.split(r"[,，、;；\s]+", text.strip()):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)\s*[-~～—到至]\s*(\d+)", part)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            if a > b:
+                a, b = b, a
+            if a < 1:
+                raise ValueError("集数必须从 1 开始")
+            out.update(range(a, b + 1))
+        elif part.isdigit():
+            n = int(part)
+            if n < 1:
+                raise ValueError("集数必须从 1 开始")
+            out.add(n)
+        else:
+            raise ValueError(f"看不懂「{part}」，请写成 3-5,8,12 这样")
+    if not out:
+        raise ValueError("没有有效的集数")
+    return out
+
+
 # ----------------------------------------------------------------------------
 # 解析剧集
 # ----------------------------------------------------------------------------
@@ -340,6 +366,15 @@ class App(tk.Tk):
         self.ent_dir.grid(row=1, column=1, sticky="ew", padx=(8, 8), pady=(8, 0), ipady=3)
         self.btn_dir = ttk.Button(top, text="选择文件夹…", command=self.on_pick_dir)
         self.btn_dir.grid(row=1, column=2, rowspan=1, pady=(8, 0))
+
+        tk.Label(top, text="集数", bg="#f5f7fb", font=("Microsoft YaHei UI", 10)).grid(row=2, column=0, sticky="w", pady=(8, 0))
+        self.var_eps = tk.StringVar()
+        epsf = tk.Frame(top, bg="#f5f7fb")
+        epsf.grid(row=2, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
+        self.ent_eps = ttk.Entry(epsf, textvariable=self.var_eps, font=("Microsoft YaHei UI", 10), width=18)
+        self.ent_eps.pack(side="left", ipady=3)
+        tk.Label(epsf, text="留空 = 全部集数；只下部分就填范围，例如 3-5,8,12", bg="#f5f7fb",
+                 fg="#6b7280", font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(10, 0))
         top.columnconfigure(1, weight=1)
 
         self.lbl_info = tk.Label(self, text="提示：把欧乐影院播放页网址粘贴进来，例如 https://www.olevod.com/details-1-84001.html",
@@ -348,7 +383,7 @@ class App(tk.Tk):
 
         bar = tk.Frame(self, bg="#f5f7fb")
         bar.pack(fill="x", padx=12, pady=(8, 4))
-        self.btn_all = ttk.Button(bar, text="下载全部", command=lambda: self.start_download(None), state="disabled")
+        self.btn_all = ttk.Button(bar, text="开始下载", command=self.on_download_range, state="disabled")
         self.btn_all.pack(side="left")
         self.btn_sel = ttk.Button(bar, text="下载选中", command=self.on_download_selected, state="disabled")
         self.btn_sel.pack(side="left", padx=(8, 0))
@@ -399,12 +434,15 @@ class App(tk.Tk):
                 self.var_dir.set(cfg["dir"])
             if cfg.get("url"):
                 self.var_url.set(cfg["url"])
+            if cfg.get("eps"):
+                self.var_eps.set(cfg["eps"])
         except Exception:
             pass
 
     def _save_cfg(self) -> None:
         try:
-            CFG_PATH.write_text(json.dumps({"dir": self.var_dir.get(), "url": self.var_url.get()},
+            CFG_PATH.write_text(json.dumps({"dir": self.var_dir.get(), "url": self.var_url.get(),
+                                            "eps": self.var_eps.get()},
                                            ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
@@ -457,6 +495,27 @@ class App(tk.Tk):
             return
         eps = {int(self.tree.item(i, "values")[0]) for i in sel}
         self.start_download(eps)
+
+    def on_download_range(self) -> None:
+        """按「集数」框下载：留空=全部，填写如 3-5,8,12 只下这些集。"""
+        if not self.info or self.running:
+            return
+        text = self.var_eps.get().strip()
+        if not text:
+            self.start_download(None)
+            return
+        try:
+            wanted = parse_ep_spec(text)
+        except ValueError as exc:
+            messagebox.showwarning("集数格式不对", f"{exc}\n\n正确写法例如：3-5,8,12（也支持 5-10、01、03）")
+            return
+        have = {e["index"] for e in self.info["eps"]}
+        missing = sorted(wanted - have)
+        if missing:
+            messagebox.showwarning("集数超出范围",
+                                   f"这部剧只有 {min(have)}–{max(have)} 集，没有：{missing}")
+            return
+        self.start_download(wanted)
 
     def on_stop(self) -> None:
         if not self.running:
@@ -525,7 +584,7 @@ class App(tk.Tk):
             iid = self.tree.insert("", "end", values=(e["index"], e["title"], "等待", ""))
             self.rows[e["index"]] = iid
         self.lbl_info.configure(
-            text=f"《{info['title']}》共 {len(info['eps'])} 集 —— 选好保存文件夹后点「下载全部」",
+            text=f"《{info['title']}》共 {len(info['eps'])} 集 —— 集数留空=全下，或填 3-5,8,12 只下这些，再点「开始下载」",
             fg="#15803d")
         self.btn_all.configure(state="normal")
         self.btn_sel.configure(state="normal")
@@ -541,10 +600,12 @@ class App(tk.Tk):
         vals[3] = detail
         tag = "ok" if status in ("完成", "已存在") else ("fail" if status in ("失败", "已停止") else "run")
         self.tree.item(iid, values=vals, tags=(tag,))
-        if status in ("完成", "已存在") and self.ep_state.get(ep) not in ("完成", "已存在"):
-            self.finished += 1
-            self.lbl_prog.configure(text=f"已完成 {self.finished}/{self.total}")
-            self.log(f"第{ep:02d}集 {status} {detail}")
+        if status in ("完成", "已存在"):
+            if self.ep_state.get(ep) not in ("完成", "已存在"):
+                self.finished += 1
+                self.lbl_prog.configure(text=f"已完成 {self.finished}/{self.total}")
+                self.log(f"第{ep:02d}集 {status} {detail}")
+            self.ep_state[ep] = status
         elif status in ("失败", "已停止"):
             self.ep_state[ep] = status
             self.log(f"第{ep:02d}集 {status} {detail}")

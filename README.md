@@ -86,8 +86,9 @@ python adcut.py "第01集.mp4" -o "D:\out\第01集_clean.mp4"
 
 `oledown.py` 是一个零配置的 Tkinter 小工具：粘贴欧乐影院播放页网址，自动列出全部集数并批量下载为 `剧名01.mp4` 等。
 
-- **用法**：双击桌面「剧集下载器」（或 `python oledown.py`）→ 粘贴网址（如 `https://www.olevod.com/details-1-84001.html`）→ 点「解析剧集」→ 选保存文件夹 → 点「下载全部」
+- **用法**：双击桌面「剧集下载器」（或 `python oledown.py`）→ 粘贴网址（如 `https://www.olevod.com/details-1-84001.html`）→ 点「解析剧集」→ 选保存文件夹 → 点「开始下载」
 - **功能**：列表多选下载、已存在自动跳过、支持停止/断点续下、右侧进度、打开保存文件夹；也支持直接粘贴一条 `.m3u8` 直链下载单个视频
+- **只下部分集数**：「集数」框留空=全部；填入 `3-5,8,12`（支持 `1-3 7，9` 等混合写法，空格/中文逗号均可）则只下这些集，越界会提示；也可在列表中按住 Ctrl/Shift 多选后点「下载选中」
 - **原理**：从播放页网址解析剧集编号 → 纯 Python 实现接口所需的 `_vv` 时间签名（移植自网页 JS 的 MD5 分片算法，不依赖 Node/浏览器）→ 调 `https://api.olelive.com/v1/pub/vod/detail/{id}/true` 拿到每集 m3u8 → `ffmpeg -headers ... -i 地址 -c copy -movflags +faststart` 原流封装保存（不转码，画质无损）
 - **依赖**：Python 3 + tkinter + `imageio-ffmpeg`（或系统 ffmpeg）
 - **打包 exe**：
