@@ -19,11 +19,69 @@ APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path
 sys.path.insert(0, str(APP_DIR))
 
 from adcut.cutter import cut_accurate
-from adcut.detector import detect
+from adcut.cutter_seg import cut_accurate_segments
+from adcut.detector import Segment, detect
 from adcut.features import extract
-from adcut.ffmpeg_utils import set_ffmpeg
+from adcut.ffmpeg_utils import duration, set_ffmpeg
 
 VIDEO_EXTS = {".mp4", ".mkv", ".ts", ".m2ts", ".mts", ".mov", ".avi", ".wmv", ".flv", ".mpg", ".mpeg", ".vob"}
+
+_TS_RE = re.compile(r"^\d+(?:\.\d+)?(?::\d+(?:\.\d+)?){0,2}$")
+
+
+def _to_seconds(tok: str) -> float:
+    total = 0.0
+    for part in tok.split(":"):
+        total = total * 60 + float(part)
+    return total
+
+
+def parse_cut_spec(spec: str) -> list[tuple[float, float | None]]:
+    """解析手动切除时间段：'95-116'、'1:21-1:56'、'13.2-'（切到片尾）、多段用逗号分隔。"""
+    s = (spec or "").strip()
+    if not s:
+        raise ValueError("请填写要切除的时间段，例如 95-116 或 1:21-1:56")
+    table = str.maketrans({
+        "：": ":", "，": ",", "、": ",", "；": ";", "－": "-", "—": "-", "–": "-",
+        "~": "-", "～": "-", "至": "-", "到": "-", "　": " ",
+    })
+    s = s.translate(table)
+    s = re.sub(r"\s*-\s*", "-", s)
+    items = [x for x in re.split(r"[,;\s]+", s) if x]
+    cuts: list[tuple[float, float | None]] = []
+    for it in items:
+        if "-" not in it:
+            raise ValueError(f"时间段「{it}」缺少「-」，应写成 开始-结束，例如 95-116 或 1:21-1:56")
+        a_txt, b_txt = it.split("-", 1)
+        if "-" in b_txt or not a_txt and not b_txt:
+            raise ValueError(f"时间段「{it}」格式不正确，应写成 开始-结束")
+        for t in (a_txt, b_txt):
+            if t and not _TS_RE.match(t):
+                raise ValueError(f"时间「{t}」格式不正确，请用秒(95)、分:秒(1:21)或时:分:秒(1:02:03)")
+        start = _to_seconds(a_txt) if a_txt else 0.0
+        end = _to_seconds(b_txt) if b_txt else None
+        if end is not None and end <= start:
+            raise ValueError(f"时间段「{it}」的结束时间必须大于开始时间")
+        cuts.append((start, end))
+    cuts.sort(key=lambda x: x[0])
+    merged: list[tuple[float, float | None]] = []
+    for a, b in cuts:
+        if merged and a <= merged[-1][1]:
+            pa, pb = merged[-1]
+            if pb is None:
+                continue
+            merged[-1] = (pa, None if b is None else max(pb, b))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def fmt_ts(sec: float) -> str:
+    sec = max(0.0, sec)
+    h = int(sec // 3600)
+    m = int(sec % 3600 // 60)
+    s = sec % 60
+    return f"{h}:{m:02d}:{s:04.1f}" if h else f"{m}:{s:04.1f}"
 
 
 def locate_ffmpeg() -> Path | None:
@@ -56,8 +114,8 @@ class App:
     def __init__(self, root: TkinterDnD.Tk):
         self.root = root
         self.root.title("电视剧自动去广告")
-        self.root.geometry("820x620")
-        self.root.minsize(720, 540)
+        self.root.geometry("840x700")
+        self.root.minsize(740, 600)
         self.q: queue.Queue = queue.Queue()
         self.files: list[Path] = []
         self.busy = False
@@ -111,6 +169,22 @@ class App:
         self.btn_browse = ttk.Button(out, text="浏览...", command=self.choose_out_dir)
         self.btn_browse.pack(side="left")
 
+        # 手动切除
+        man = ttk.LabelFrame(self.root, text="手动切除（自动处理后仍有残留广告时使用）", padding=8)
+        man.pack(fill="x", padx=10, pady=4)
+        row = ttk.Frame(man)
+        row.pack(fill="x")
+        ttk.Label(row, text="切除时间段：").pack(side="left")
+        self.manual_spec = tk.StringVar()
+        self.entry_manual = ttk.Entry(row, textvariable=self.manual_spec, width=30)
+        self.entry_manual.pack(side="left", padx=(0, 8))
+        self.entry_manual.bind("<Return>", lambda _e: self.start_manual())
+        self.btn_manual = ttk.Button(row, text="手动切除", command=self.start_manual)
+        self.btn_manual.pack(side="left")
+        ttk.Label(man, text="格式：95-116 或 1:21-1:56，多段用逗号隔开（如 13.2-95, 116.5-），不填结束时间=切到片尾。\n"
+                            "列表里选中哪几集就只处理哪几集，未选中则处理全部；输出 *_已切除.mp4，音画同步。",
+                  foreground="#666", font=("Microsoft YaHei UI", 8), justify="left").pack(anchor="w", pady=(4, 0))
+
         # 操作行
         act = ttk.Frame(self.root)
         act.pack(fill="x", padx=10, pady=6)
@@ -131,7 +205,8 @@ class App:
         lsb = ttk.Scrollbar(logf, orient="vertical", command=self.log.yview)
         lsb.pack(side="right", fill="y")
         self.log.config(yscrollcommand=lsb.set)
-        self._log("把视频拖进上方列表，或点「添加视频」，然后点「开始处理」。\n")
+        self._log("把视频拖进上方列表，或点「添加视频」，然后点「开始处理」。\n"
+                  "自动处理后若发现个别残留广告，在「手动切除」里填时间段（如 1:21-1:56）后点「手动切除」。\n")
 
     def _log(self, text: str) -> None:
         self.log.config(state="normal")
@@ -217,35 +292,142 @@ class App:
         if target and target.is_dir():
             os.startfile(str(target))
 
+    def _prepare_output(self) -> tuple[Path | None, bool]:
+        mode = self.out_mode.get()
+        if mode == "custom":
+            text = self.out_dir.get().strip()
+            if not text:
+                messagebox.showinfo("提示", "请指定输出文件夹，或选择「与原视频相同文件夹」。")
+                return None, False
+            p = Path(text)
+            try:
+                p.mkdir(parents=True, exist_ok=True)
+            except Exception as exc:
+                messagebox.showerror("错误", f"无法创建输出文件夹：{exc}")
+                return None, False
+            return p, True
+        return None, True
+
+    def _set_busy(self, busy: bool) -> None:
+        self.busy = busy
+        state = "disabled" if busy else "normal"
+        self.btn_start.config(state=state)
+        self.btn_manual.config(state=state)
+        self.btn_add.config(state=state)
+        if busy:
+            self.btn_open.config(state="disabled")
+        elif self.last_outdir is not None:
+            self.btn_open.config(state="normal")
+
     def start(self) -> None:
         if self.busy or not self.files:
             if not self.files:
                 messagebox.showinfo("提示", "请先拖入或选择视频文件。")
             return
-        mode = self.out_mode.get()
-        custom = Path(self.out_dir.get().strip()) if mode == "custom" and self.out_dir.get().strip() else None
-        if mode == "custom" and custom is None:
-            messagebox.showinfo("提示", "请指定输出文件夹，或选择「与原视频相同文件夹」。")
+        custom, ok = self._prepare_output()
+        if not ok:
             return
-        if custom is not None:
-            try:
-                custom.mkdir(parents=True, exist_ok=True)
-            except Exception as exc:
-                messagebox.showerror("错误", f"无法创建输出文件夹：{exc}")
-                return
         files = list(self.files)
         ffmpeg = locate_ffmpeg()
         if ffmpeg is None:
             messagebox.showerror("错误", "找不到 ffmpeg.exe，请确认 bin 目录完整。")
             return
-        self.busy = True
-        self.btn_start.config(state="disabled")
-        self.btn_add.config(state="disabled")
-        self.btn_open.config(state="disabled")
+        self._set_busy(True)
         self.progress["value"] = 0
         self.progress["maximum"] = len(files)
         self.q.put(("status", "处理中..."))
         threading.Thread(target=self.worker, args=(files, custom, ffmpeg), daemon=True).start()
+
+    def start_manual(self) -> None:
+        if self.busy:
+            return
+        if not self.files:
+            messagebox.showinfo("提示", "请先拖入或选择视频文件。")
+            return
+        try:
+            cuts = parse_cut_spec(self.manual_spec.get())
+        except ValueError as exc:
+            messagebox.showerror("时间段格式有误", str(exc))
+            return
+        custom, ok = self._prepare_output()
+        if not ok:
+            return
+        sel = list(self.listbox.curselection())
+        files = [self.files[i] for i in sel] if sel else list(self.files)
+        desc = "、".join(
+            f"{fmt_ts(a)}-{'片尾' if b is None else fmt_ts(b)}" for a, b in cuts
+        )
+        ffmpeg = locate_ffmpeg()
+        if ffmpeg is None:
+            messagebox.showerror("错误", "找不到 ffmpeg.exe，请确认 bin 目录完整。")
+            return
+        self._log(f"\n手动切除时间段：{desc}，待处理 {len(files)} 个文件。\n")
+        self._set_busy(True)
+        self.progress["value"] = 0
+        self.progress["maximum"] = len(files)
+        self.q.put(("status", "手动切除中..."))
+        threading.Thread(target=self.manual_worker, args=(files, custom, ffmpeg, cuts), daemon=True).start()
+
+    def manual_worker(self, files: list[Path], custom: Path | None, ffmpeg: Path,
+                      cuts: list[tuple[float, float | None]]) -> None:
+        old_out, old_err = sys.stdout, sys.stderr
+        set_ffmpeg(ffmpeg)
+        outputs: list[Path] = []
+        sys.stdout = QueueWriter(self.q)
+        sys.stderr = QueueWriter(self.q)
+        try:
+            for idx, src in enumerate(files, 1):
+                self.q.put(("log", f"\n{'=' * 56}\n[{idx}/{len(files)}] {src.name}\n"))
+                self.q.put(("status", f"{idx}/{len(files)}"))
+                try:
+                    t0 = time.time()
+                    dur = duration(str(src))
+                    if dur <= 0:
+                        raise RuntimeError("读取视频时长失败")
+                    eff: list[tuple[float, float]] = []
+                    for a, b in cuts:
+                        cs = min(max(0.0, a), dur)
+                        ce = dur if b is None else min(dur, b)
+                        if ce - cs >= 0.3:
+                            eff.append((cs, ce))
+                    if not eff:
+                        raise RuntimeError("所填时间段超出视频时长范围")
+                    keeps: list[Segment] = []
+                    cur = 0.0
+                    for cs, ce in eff:
+                        if cs - cur >= 0.3:
+                            keeps.append(Segment(cur, cs))
+                        cur = max(cur, ce)
+                    if dur - cur >= 0.3:
+                        keeps.append(Segment(cur, dur))
+                    if not keeps:
+                        raise RuntimeError("切除后没有剩余片段，未输出文件")
+                    out_dir = custom if custom else src.parent
+                    dst = out_dir / (src.stem + "_已切除.mp4")
+                    removed = sum(ce - cs for cs, ce in eff)
+                    self.q.put(("log", f"  视频时长 {fmt_ts(dur)}；切除 {len(eff)} 段共 {removed:.1f}s，"
+                                       f"保留 {len(keeps)} 段重编码中（音画对齐，请稍候）...\n"))
+                    for cs, ce in eff:
+                        self.q.put(("log", f"    - 切除 {fmt_ts(cs)} → {fmt_ts(ce)}  ({ce - cs:.1f}s)\n"))
+                    cut_accurate_segments(src, keeps, dst)
+                    report = {
+                        "input": str(src), "duration": round(dur, 2), "mode": "manual",
+                        "output": str(dst),
+                        "cuts": [{"start": round(cs, 3), "end": round(ce, 3)} for cs, ce in eff],
+                        "keeps": [{"start": round(k.start, 3), "end": round(k.end, 3)} for k in keeps],
+                    }
+                    dst.with_name(dst.stem + "_报告.json").write_text(
+                        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+                    outputs.append(dst)
+                    self.q.put(("log", f"  完成：{dst.name}  用时 {time.time() - t0:.0f}s\n"))
+                except Exception as exc:
+                    self.q.put(("log", f"  [错误] {exc}\n"))
+                self.q.put(("progress", idx))
+        finally:
+            sys.stdout, sys.stderr = old_out, old_err
+            self.q.put(("log", f"\n手动切除结束，成功输出 {len(outputs)} 个文件。\n"))
+            self.q.put(("done", outputs))
 
     def worker(self, files: list[Path], custom: Path | None, ffmpeg: Path) -> None:
         old_out, old_err = sys.stdout, sys.stderr
@@ -297,12 +479,10 @@ class App:
 
     def finish(self, outputs: list[Path]) -> None:
         self.busy = False
-        self.btn_start.config(state="normal")
-        self.btn_add.config(state="normal")
         self.lbl_status.config(text="已完成")
         if outputs:
             self.last_outdir = outputs[-1].parent
-            self.btn_open.config(state="normal")
+        self._set_busy(False)
 
 
 def main() -> None:
