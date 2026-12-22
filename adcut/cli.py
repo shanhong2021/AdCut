@@ -51,18 +51,19 @@ def process(args: argparse.Namespace, path: Path) -> int:
         print(f"      #{i:02d}  {_fmt_time(ad.start)} - {_fmt_time(ad.end)} "
               f"({ad.length:5.1f}s)  置信度 {ad.confidence:.2f}  [{', '.join(ad.reasons)}]")
 
-    report = {
-        "input": str(path.resolve()),
-        "duration": res.duration,
-        "mode": "accurate" if args.accurate else "fast",
-        "stats": res.stats,
-        "ads": [{"start": a.start, "end": a.end, "length": round(a.length, 2),
-                 "confidence": round(a.confidence, 3), "reasons": a.reasons} for a in res.ads],
-        "keeps": [{"start": k.start, "end": k.end} for k in res.keeps],
-    }
-    report_path = path.with_name(path.stem + "_广告报告.json")
-    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"      检测报告: {report_path.name}")
+    if args.report:
+        report = {
+            "input": str(path.resolve()),
+            "duration": res.duration,
+            "mode": "accurate" if args.accurate else "fast",
+            "stats": res.stats,
+            "ads": [{"start": a.start, "end": a.end, "length": round(a.length, 2),
+                     "confidence": round(a.confidence, 3), "reasons": a.reasons} for a in res.ads],
+            "keeps": [{"start": k.start, "end": k.end} for k in res.keeps],
+        }
+        report_path = path.with_name(path.stem + "_广告报告.json")
+        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"      检测报告: {report_path.name}")
 
     if args.dry_run:
         print("[3/3] 仅检测模式，未修改视频。")
@@ -99,6 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--guard", type=float, default=0.0,
                    help="快速模式每段起点向内收缩秒数，用于消除关键帧残留（默认 0）")
     p.add_argument("--fps", type=float, default=2.0, help="画面采样帧率（默认 2）")
+    p.add_argument("--report", action="store_true", help="额外写出 *_广告报告.json 检测报告（默认不写）")
     p.add_argument("--no-repeat", action="store_true", help="关闭重复画面匹配")
     p.add_argument("--keep-intro", action="store_true", help="保留片头平台出品镜头（默认剔除）")
     p.add_argument("--ffmpeg", help="指定 ffmpeg.exe 路径")

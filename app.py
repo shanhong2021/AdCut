@@ -1,7 +1,6 @@
 """电视剧自动去广告 - 桌面版（支持拖拽、批量、自选输出目录）。"""
 from __future__ import annotations
 
-import json
 import os
 import queue
 import re
@@ -190,7 +189,7 @@ class App:
         self.btn_manual = ttk.Button(row, text="手动切除", command=self.start_manual)
         self.btn_manual.pack(side="left")
         ttk.Label(man, text="格式：95-116 或 1:21-1:56，多段用逗号隔开（如 13.2-95, 116.5-），不填结束时间=切到片尾。\n"
-                            "列表里选中哪几集就只处理哪几集，未选中则处理全部；输出 *_已切除.mp4，音画同步。",
+                            "列表里选中哪几集就只处理哪几集，未选中则处理全部；输出 *_已切除.mp4，音画同步，不产生其他文件。",
                   foreground="#666", font=("Microsoft YaHei UI", 8), justify="left").pack(anchor="w", pady=(4, 0))
 
         # 操作行
@@ -447,15 +446,6 @@ class App:
                         src, keeps, dst,
                         on_progress=lambda f, _i=idx - 1: self._emit_progress(_i, 0.02 + 0.98 * f),
                     )
-                    report = {
-                        "input": str(src), "duration": round(dur, 2), "mode": "manual",
-                        "output": str(dst),
-                        "cuts": [{"start": round(cs, 3), "end": round(ce, 3)} for cs, ce in eff],
-                        "keeps": [{"start": round(k.start, 3), "end": round(k.end, 3)} for k in keeps],
-                    }
-                    dst.with_name(dst.stem + "_报告.json").write_text(
-                        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
-                    )
                     outputs.append(dst)
                     self.q.put(("log", f"  完成：{dst.name}  用时 {time.time() - t0:.0f}s\n"))
                 except Exception as exc:
@@ -499,16 +489,6 @@ class App:
                     cut_accurate(
                         src, res.keeps, dst,
                         on_progress=lambda f, _i=idx - 1: self._emit_progress(_i, 0.25 + 0.75 * f),
-                    )
-                    report = {
-                        "input": str(src), "duration": round(res.duration, 2), "mode": "accurate",
-                        "output": str(dst), "stats": res.stats,
-                        "ads": [{"start": a.start, "end": a.end, "length": round(a.length, 2),
-                                 "confidence": a.confidence, "reasons": a.reasons} for a in res.ads],
-                        "keeps": [{"start": k.start, "end": k.end} for k in res.keeps],
-                    }
-                    dst.with_name(dst.stem + "_广告报告.json").write_text(
-                        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
                     )
                     outputs.append(dst)
                     self.q.put(("log", f"  完成：{dst.name}  用时 {time.time() - t0:.0f}s\n"))
