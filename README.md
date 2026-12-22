@@ -2,7 +2,7 @@
 
 自动识别本地录制的电视剧视频中的整段插播广告、平台出品片头与片头贴片广告，并一键无损/精确裁剪合并。纯 Python 实现，只依赖 `ffmpeg`，自带图形界面（支持拖拽、批量、自选输出目录）。
 
-> 仅用于处理自己本地录制/拥有版权的视频文件；不提供任何下载功能，不支持也不尝试绕过任何平台 DRM 加密内容。
+> 本仓库包含两个独立工具：**AdCut 去广告**（默认，处理本地录制/拥有版权的视频）与附带的 **OleDown 剧集下载器**（`oledown.py`，用于个人观看已公开可播放的剧集，请勿传播下载内容，不支持也不尝试绕过任何平台 DRM 加密内容）。
 
 ## 功能特性
 
@@ -82,6 +82,22 @@ python adcut.py "第01集.mp4" -o "D:\out\第01集_clean.mp4"
 
 输出默认保存在原视频同目录：`原文件名_去广告.mp4` + `原文件名_广告报告.json`，原文件不会改动。
 
+## 附带工具：OleDown 剧集批量下载器
+
+`oledown.py` 是一个零配置的 Tkinter 小工具：粘贴欧乐影院播放页网址，自动列出全部集数并批量下载为 `剧名01.mp4` 等。
+
+- **用法**：双击桌面「剧集下载器」（或 `python oledown.py`）→ 粘贴网址（如 `https://www.olevod.com/details-1-84001.html`）→ 点「解析剧集」→ 选保存文件夹 → 点「下载全部」
+- **功能**：列表多选下载、已存在自动跳过、支持停止/断点续下、右侧进度、打开保存文件夹；也支持直接粘贴一条 `.m3u8` 直链下载单个视频
+- **原理**：从播放页网址解析剧集编号 → 纯 Python 实现接口所需的 `_vv` 时间签名（移植自网页 JS 的 MD5 分片算法，不依赖 Node/浏览器）→ 调 `https://api.olelive.com/v1/pub/vod/detail/{id}/true` 拿到每集 m3u8 → `ffmpeg -headers ... -i 地址 -c copy -movflags +faststart` 原流封装保存（不转码，画质无损）
+- **依赖**：Python 3 + tkinter + `imageio-ffmpeg`（或系统 ffmpeg）
+- **打包 exe**：
+
+```bash
+pyinstaller --onefile --windowed --clean --name OleDown --icon OleDown.ico --add-data "OleDown.ico;." oledown.py
+```
+
+> 说明：每个站点的接口与签名规则不同，当前仅适配欧乐影院；`_vv` 签名算法可能随站点 JS 更新而变化，失效时需对照页面脚本更新 `_vv()`。下载文件较大（每集约 300MB），注意磁盘空间。
+
 ## 打包独立 exe（Windows）
 
 ```bash
@@ -106,6 +122,7 @@ AdCut/
 ├─ app.py              桌面拖拽版（TkinterDnD）
 ├─ adcut_gui.py        简易窗口版（Tkinter）
 ├─ adcut.py            命令行顶层入口
+├─ oledown.py          附带工具：OleDown 剧集批量下载器（Tkinter GUI）
 ├─ assets/             应用图标
 ├─ requirements.txt
 └─ README.md
